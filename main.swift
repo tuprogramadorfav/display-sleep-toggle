@@ -220,33 +220,44 @@ func canCreateKeyTap() -> Bool {
     return true
 }
 
-// The brightness key tap, on a thread of its own: every key press on the Mac waits for its callback,
-// so it must never wait behind the main thread's pmset calls, menus or alerts.
-// A self-check every 2 seconds (and whenever the Accessibility list changes):
-// - removes the tap once the Accessibility permission is gone, because macOS then stops delivering
-//   keyboard input to every app until the tap goes away, and installs it again once it's back;
-// - replaces the tap when WindowServer reports it slow. On 2026-12-10 a tap that had been running
-//   for 22 days held every key for 0.5-5 s (letters repeated, and Cmd + Brightness Down fell through to
-//   macOS's mirroring) until the app restarted. If a fresh tap is slow too, the app exits and launchd
-//   starts it again.
+// The brightness key tap. Every key press on the Mac waits for its callback, so the callback runs on
+// a thread that does nothing else: no pmset calls, menus or alerts (the main thread), and no calls
+// into WindowServer. WindowServer waits for the callback while delivering a key, so a callback thread
+// that is itself waiting for WindowServer can stall both until macOS's tap timeout; letters then repeat
+// and the brightness keys fall through to macOS. Version 1.0 checked the permission on the callback
+// thread twice a second, and after 22 days of running it let keys repeat and Cmd + Brightness Down
+// fall through (2026-12-10). That was never proven to be the cause, but it is the likeliest one.
+//
+// A checker on another thread creates a throwaway tap every second (and whenever the Accessibility
+// list changes) to see whether the permission is still granted. It removes the tap once the
+// permission is gone, because macOS then stops delivering keyboard input to every app until the tap
+// goes away, and installs it again once it's back.
+//
+// WindowServer's own tap statistics (CGGetEventTapList's avgUsecLatency) are no measure of health:
+// they jump to seconds while the keyboard is idle. Version 1.1 acted on them and restarted a healthy
+// app over and over. The callback measures each key's real delay itself and logs the slow ones.
 final class BrightnessKeyTap {
-    // People notice typing lag well before macOS gives up on a tap.
-    static let maxLatencyMicroseconds: Float = 200_000
-    static let checkInterval: CFTimeInterval = 2
-    // A replacement that is slow again within this time didn't help, so the app restarts.
-    static let replacementGracePeriod: CFTimeInterval = 30
+    static let checkInterval: DispatchTimeInterval = .seconds(1)
+    // Keys this late are worth a log line: people notice typing lag at around 100-200 ms.
+    static let lateEventNanoseconds: UInt64 = 200_000_000
 
     private let onDim: () -> Void
     private let onUndoDim: () -> Void
-    // Set on the main thread while the next Brightness Up should undo the dim; read by the tap.
+    // Set on the main thread while the next Brightness Up should undo the dim; read by the callback.
     private let undoArmedState = OSAllocatedUnfairLock(initialState: false)
     private let installedState = OSAllocatedUnfairLock(initialState: false)
+    private let checker = DispatchQueue(label: "BrightnessKeyTap.checker", qos: .userInitiated)
+    private var checkTimer: DispatchSourceTimer?
+    private let timebase: mach_timebase_info_data_t = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        return info
+    }()
 
     // Only the tap thread touches these.
     private var runLoop: CFRunLoop!
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
-    private var replacedAt: CFAbsoluteTime?
     // Swallows the rest of the Brightness Up press (repeats and key up) that triggered the undo.
     private var swallowingBrightnessUp = false
 
@@ -262,17 +273,17 @@ final class BrightnessKeyTap {
         set { undoArmedState.withLock { $0 = newValue } }
     }
 
-    // Starts the tap thread and returns once it has tried to install the tap.
+    // Starts the tap thread and the checker, and returns once the tap thread has tried to install the tap.
     func start() {
         let ready = DispatchSemaphore(value: 0)
         let thread = Thread { [self] in
             runLoop = CFRunLoopGetCurrent()
+            // A run loop returns once it has nothing to watch, which would end this thread whenever there
+            // is no tap (no permission yet, or after it was switched off). This source never fires.
+            var context = CFRunLoopSourceContext(version: 0, info: nil, retain: nil, release: nil, copyDescription: nil,
+                                                 equal: nil, hash: nil, schedule: nil, cancel: nil, perform: { _ in })
+            CFRunLoopAddSource(runLoop, CFRunLoopSourceCreate(nil, 0, &context), .commonModes)
             install()
-            let timer = CFRunLoopTimerCreateWithHandler(
-                nil, CFAbsoluteTimeGetCurrent() + Self.checkInterval, Self.checkInterval, 0, 0
-            ) { [weak self] _ in self?.check() }
-            CFRunLoopTimerSetTolerance(timer, 0.5)
-            CFRunLoopAddTimer(runLoop, timer, .commonModes)
             ready.signal()
             CFRunLoopRun()
         }
@@ -280,11 +291,33 @@ final class BrightnessKeyTap {
         thread.qualityOfService = .userInteractive
         thread.start()
         ready.wait()
+        let timer = DispatchSource.makeTimerSource(queue: checker)
+        timer.schedule(deadline: .now() + Self.checkInterval, repeating: Self.checkInterval, leeway: .milliseconds(250))
+        timer.setEventHandler { [weak self] in self?.checkPermission() }
+        timer.resume()
+        checkTimer = timer
     }
 
-    // Runs the self-check on the tap thread now instead of at the next tick.
+    // Checks the permission now instead of at the next tick, e.g. when the Accessibility list changes.
     func checkNow() {
-        CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue) { [weak self] in self?.check() }
+        checker.async { [weak self] in self?.checkPermission() }
+    }
+
+    // On the checker thread.
+    private func checkPermission() {
+        let granted = canCreateKeyTap()
+        if granted && !isInstalled {
+            onTapThread { $0.install() }
+        } else if !granted && isInstalled {
+            keyLog.notice("Accessibility permission removed, removing the key tap")
+            onTapThread { $0.remove() }
+        }
+    }
+
+    private func onTapThread(_ block: @escaping (BrightnessKeyTap) -> Void) {
+        CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue) { [weak self] in
+            if let self { block(self) }
+        }
         CFRunLoopWakeUp(runLoop)
     }
 
@@ -304,6 +337,7 @@ final class BrightnessKeyTap {
         tap = newTap
         source = newSource
         installedState.withLock { $0 = true }
+        keyLog.notice("Key tap installed")
     }
 
     private func remove() {
@@ -317,45 +351,23 @@ final class BrightnessKeyTap {
         installedState.withLock { $0 = false }
     }
 
-    private func check() {
-        guard let tap else {
-            install()
-            return
-        }
-        if !canCreateKeyTap() {
-            keyLog.notice("Accessibility permission removed, removing the key tap")
-            remove()
-            return
-        }
-        guard let info = ownTapInformation() else { return }
-        if !info.enabled { CGEvent.tapEnable(tap: tap, enable: true) }
-        guard info.avgUsecLatency > Self.maxLatencyMicroseconds else { return }
-        let milliseconds = Int(info.avgUsecLatency / 1000)
-        if let replacedAt, CFAbsoluteTimeGetCurrent() - replacedAt < Self.replacementGracePeriod {
-            keyLog.error("Key tap slow again (\(milliseconds) ms per key) right after replacing it, restarting the app")
-            exit(EXIT_FAILURE)  // launchd starts it again
-        }
-        keyLog.notice("Key tap slow (\(milliseconds) ms per key), replacing it")
-        remove()
-        install()
-        replacedAt = CFAbsoluteTimeGetCurrent()
-    }
-
-    // WindowServer's statistics for this app's tap.
-    private func ownTapInformation() -> CGEventTapInformation? {
-        var count: UInt32 = 0
-        guard CGGetEventTapList(0, nil, &count) == .success, count > 0 else { return nil }
-        var list = [CGEventTapInformation](repeating: CGEventTapInformation(), count: Int(count))
-        guard CGGetEventTapList(count, &list, &count) == .success else { return nil }
-        let pid = getpid()
-        return list.prefix(Int(count)).first { $0.tappingProcess == pid && $0.options == .defaultTap }
+    // How long ago the event happened. Event timestamps count mach_absolute_time ticks.
+    private func age(of event: CGEvent) -> UInt64 {
+        let now = mach_absolute_time()
+        guard now > event.timestamp else { return 0 }
+        return (now - event.timestamp) * UInt64(timebase.numer) / UInt64(timebase.denom)
     }
 
     private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         let pass = Unmanaged.passUnretained(event)
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if type == .tapDisabledByTimeout { keyLog.error("macOS disabled the key tap for answering too slowly, enabling it again") }
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return pass
+        }
+        let late = age(of: event)
+        if late > Self.lateEventNanoseconds {
+            keyLog.notice("A key event reached the tap \(late / 1_000_000) ms after it happened")
         }
         guard let key = brightnessKeyEvent(type: type, event: event) else { return pass }
         let modifiers = event.flags.intersection([.maskCommand, .maskShift, .maskAlternate, .maskControl])
@@ -438,7 +450,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         registerHotKey(keyCode: kVK_F1, modifiers: cmdKey) { toggleMirroring() }
         keyTap.start()
         if !keyTap.isInstalled {
-            // Shows the system prompt to allow Accessibility; the tap's self-check installs it once granted.
+            // Shows the system prompt to allow Accessibility; the checker installs the tap once it's granted.
             let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
             AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
         }
@@ -462,7 +474,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         powerSettingsWatcher = PowerSettingsWatcher { [weak self] in self?.refresh() }
     }
 
-    // TCC can apply the change a moment after the notification, so the tap checks twice.
+    // TCC can apply the change a moment after the notification, so the checker looks twice.
     @objc func accessibilityChanged() {
         keyTap.checkNow()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.keyTap.checkNow() }

@@ -6,7 +6,7 @@
   <key>CFBundleIdentifier</key><string>io.github.tuprogramadorfav.DisplaySleepToggle</string>
   <key>CFBundleExecutable</key><string>DisplaySleepToggle</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.1</string>
+  <key>CFBundleShortVersionString</key><string>1.2</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
 </dict>
