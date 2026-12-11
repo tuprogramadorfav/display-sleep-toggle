@@ -1,6 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 import IOKit
+import SystemConfiguration
 import os
 
 // Toggles "Turn display off when inactive", on battery and on power adapter together, between Never and 10 minutes.
@@ -35,6 +36,67 @@ func currentDisplaySleep() -> Int? {
         return parts.count == 2 && parts[0] == "displaysleep" ? Int(parts[1]) : nil
     }
     return Set(values).count == 1 ? values.first : nil
+}
+
+// Calls onChange on the main thread when display sleep may have changed, so nothing polls pmset.
+// powerd publishes the current power source's settings in SCDynamicStore right away, and a few
+// seconds later rewrites its preferences file, which holds both power sources: a change in System
+// Settings to the source not in use only shows up there.
+final class PowerSettingsWatcher {
+    static let settingsKey = "State:/IOKit/PowerManagement/CurrentSettings"
+    static let preferencesPath = "/Library/Preferences/com.apple.PowerManagement.plist"
+
+    private let onChange: () -> Void
+    private var store: SCDynamicStore?
+    private var fileSource: DispatchSourceFileSystemObject?
+    private var changePending = false
+
+    init(onChange: @escaping () -> Void) {
+        self.onChange = onChange
+        var context = SCDynamicStoreContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
+                                            retain: nil, release: nil, copyDescription: nil)
+        let store = SCDynamicStoreCreate(nil, "DisplaySleepToggle" as CFString, { _, _, info in
+            guard let info else { return }
+            Unmanaged<PowerSettingsWatcher>.fromOpaque(info).takeUnretainedValue().changed()
+        }, &context)
+        if let store {
+            SCDynamicStoreSetNotificationKeys(store, [Self.settingsKey] as CFArray, nil)
+            SCDynamicStoreSetDispatchQueue(store, .main)
+            self.store = store
+        }
+        watchPreferencesFile()
+    }
+
+    // powerd replaces the file instead of writing into it, so each replacement moves the watch to the new file.
+    private func watchPreferencesFile() {
+        let fd = open(Self.preferencesPath, O_EVTONLY)
+        guard fd >= 0 else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.watchPreferencesFile() }
+            return
+        }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .delete, .rename], queue: .main)
+        source.setEventHandler { [weak self, unowned source] in
+            guard let self else { return }
+            changed()
+            if !source.data.isDisjoint(with: [.delete, .rename]) {
+                source.cancel()
+                watchPreferencesFile()
+            }
+        }
+        source.setCancelHandler { close(fd) }
+        source.resume()
+        fileSource = source
+    }
+
+    // One change can arrive as several events; they become one onChange.
+    private func changed() {
+        guard !changePending else { return }
+        changePending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            self?.changePending = false
+            self?.onChange()
+        }
+    }
 }
 
 func isLidClosed() -> Bool {
@@ -144,62 +206,6 @@ func brightnessKeyEvent(type: CGEventType, event: CGEvent) -> BrightnessKeyEvent
     return BrightnessKeyEvent(isUp: key == auxBrightnessUpKey, isDown: (media.data1 & 0xFF00) >> 8 == 0x0A,
                               isRepeat: media.data1 & 0x1 != 0)
 }
-var brightnessKeyTap: CFMachPort?
-var brightnessKeyTapSource: CFRunLoopSource?
-var dimAction: (() -> Void)?
-var undoDimAction: (() -> Void)?
-// Brightness before Cmd + Brightness Down dimmed the screen. While set, the next Brightness Up undoes the dim.
-var brightnessBeforeDim: Float?
-// Swallows the rest of the Brightness Up press (repeats and key up) that triggered the undo.
-var swallowingBrightnessUp = false
-
-func installBrightnessKeyTap(dim: @escaping () -> Void, undoDim: @escaping () -> Void) -> Bool {
-    dimAction = dim
-    undoDimAction = undoDim
-    guard let tap = CGEvent.tapCreate(
-        tap: .cghidEventTap, place: .headInsertEventTap, options: .defaultTap,
-        eventsOfInterest: CGEventMask(1 << CGEventType.keyDown.rawValue | 1 << CGEventType.keyUp.rawValue
-                                      | 1 << systemDefinedEventType),
-        callback: { _, type, event, _ in
-            let pass = Unmanaged.passUnretained(event)
-            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                if let tap = brightnessKeyTap { CGEvent.tapEnable(tap: tap, enable: true) }
-                return pass
-            }
-            guard let key = brightnessKeyEvent(type: type, event: event) else { return pass }
-            let modifiers = event.flags.intersection([.maskCommand, .maskShift, .maskAlternate, .maskControl])
-            let isPress = key.isDown && !key.isRepeat
-            // The actions shell out to pmset, so they run after the callback returns.
-            if !key.isUp && modifiers == .maskCommand {
-                if isPress {
-                    keyLog.debug("Cmd + Brightness Down")
-                    DispatchQueue.main.async { dimAction?() }
-                }
-                return nil
-            }
-            if key.isUp {
-                if swallowingBrightnessUp {
-                    if !key.isDown { swallowingBrightnessUp = false }
-                    return nil
-                }
-                if isPress && brightnessBeforeDim != nil && modifiers.subtracting(.maskCommand).isEmpty {
-                    keyLog.debug("Brightness Up after dim")
-                    swallowingBrightnessUp = true
-                    DispatchQueue.main.async { undoDimAction?() }
-                    return nil
-                }
-            }
-            return pass
-        },
-        userInfo: nil
-    ) else { return false }
-    let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
-    brightnessKeyTap = tap
-    brightnessKeyTapSource = source
-    CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-    CGEvent.tapEnable(tap: tap, enable: true)
-    return true
-}
 
 // Whether the Accessibility permission is still granted. AXIsProcessTrusted and the other permission
 // checks cache their answer for the life of the process, but WindowServer decides on every tap
@@ -214,19 +220,170 @@ func canCreateKeyTap() -> Bool {
     return true
 }
 
-// If the Accessibility permission is removed while the tap is installed, macOS stops delivering
-// keyboard input to every app until the tap goes away, so it has to be removed right away.
-// The retry timer in AppDelegate installs it again once the permission is back.
-func removeBrightnessKeyTapIfRevoked() {
-    guard let tap = brightnessKeyTap, !canCreateKeyTap() else { return }
-    keyLog.notice("Accessibility permission removed, removing the key tap")
-    CGEvent.tapEnable(tap: tap, enable: false)
-    if let source = brightnessKeyTapSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
-    CFMachPortInvalidate(tap)
-    brightnessKeyTap = nil
-    brightnessKeyTapSource = nil
-    brightnessBeforeDim = nil
-    swallowingBrightnessUp = false
+// The brightness key tap, on a thread of its own: every key press on the Mac waits for its callback,
+// so it must never wait behind the main thread's pmset calls, menus or alerts.
+// A self-check every 2 seconds (and whenever the Accessibility list changes):
+// - removes the tap once the Accessibility permission is gone, because macOS then stops delivering
+//   keyboard input to every app until the tap goes away, and installs it again once it's back;
+// - replaces the tap when WindowServer reports it slow. On 2026-12-10 a tap that had been running
+//   for 22 days held every key for 0.5-5 s (letters repeated, and Cmd + Brightness Down fell through to
+//   macOS's mirroring) until the app restarted. If a fresh tap is slow too, the app exits and launchd
+//   starts it again.
+final class BrightnessKeyTap {
+    // People notice typing lag well before macOS gives up on a tap.
+    static let maxLatencyMicroseconds: Float = 200_000
+    static let checkInterval: CFTimeInterval = 2
+    // A replacement that is slow again within this time didn't help, so the app restarts.
+    static let replacementGracePeriod: CFTimeInterval = 30
+
+    private let onDim: () -> Void
+    private let onUndoDim: () -> Void
+    // Set on the main thread while the next Brightness Up should undo the dim; read by the tap.
+    private let undoArmedState = OSAllocatedUnfairLock(initialState: false)
+    private let installedState = OSAllocatedUnfairLock(initialState: false)
+
+    // Only the tap thread touches these.
+    private var runLoop: CFRunLoop!
+    private var tap: CFMachPort?
+    private var source: CFRunLoopSource?
+    private var replacedAt: CFAbsoluteTime?
+    // Swallows the rest of the Brightness Up press (repeats and key up) that triggered the undo.
+    private var swallowingBrightnessUp = false
+
+    init(onDim: @escaping () -> Void, onUndoDim: @escaping () -> Void) {
+        self.onDim = onDim
+        self.onUndoDim = onUndoDim
+    }
+
+    var isInstalled: Bool { installedState.withLock { $0 } }
+
+    var undoArmed: Bool {
+        get { undoArmedState.withLock { $0 } }
+        set { undoArmedState.withLock { $0 = newValue } }
+    }
+
+    // Starts the tap thread and returns once it has tried to install the tap.
+    func start() {
+        let ready = DispatchSemaphore(value: 0)
+        let thread = Thread { [self] in
+            runLoop = CFRunLoopGetCurrent()
+            install()
+            let timer = CFRunLoopTimerCreateWithHandler(
+                nil, CFAbsoluteTimeGetCurrent() + Self.checkInterval, Self.checkInterval, 0, 0
+            ) { [weak self] _ in self?.check() }
+            CFRunLoopTimerSetTolerance(timer, 0.5)
+            CFRunLoopAddTimer(runLoop, timer, .commonModes)
+            ready.signal()
+            CFRunLoopRun()
+        }
+        thread.name = "BrightnessKeyTap"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+        ready.wait()
+    }
+
+    // Runs the self-check on the tap thread now instead of at the next tick.
+    func checkNow() {
+        CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue) { [weak self] in self?.check() }
+        CFRunLoopWakeUp(runLoop)
+    }
+
+    private func install() {
+        guard tap == nil, let newTap = CGEvent.tapCreate(
+            tap: .cghidEventTap, place: .headInsertEventTap, options: .defaultTap,
+            eventsOfInterest: CGEventMask(1 << CGEventType.keyDown.rawValue | 1 << CGEventType.keyUp.rawValue
+                                          | 1 << systemDefinedEventType),
+            callback: { _, type, event, info in
+                Unmanaged<BrightnessKeyTap>.fromOpaque(info!).takeUnretainedValue().handle(type: type, event: event)
+            },
+            userInfo: Unmanaged.passUnretained(self).toOpaque()
+        ) else { return }
+        let newSource = CFMachPortCreateRunLoopSource(nil, newTap, 0)
+        CFRunLoopAddSource(runLoop, newSource, .commonModes)
+        CGEvent.tapEnable(tap: newTap, enable: true)
+        tap = newTap
+        source = newSource
+        installedState.withLock { $0 = true }
+    }
+
+    private func remove() {
+        guard let tap else { return }
+        CGEvent.tapEnable(tap: tap, enable: false)
+        if let source { CFRunLoopRemoveSource(runLoop, source, .commonModes) }
+        CFMachPortInvalidate(tap)
+        self.tap = nil
+        source = nil
+        swallowingBrightnessUp = false
+        installedState.withLock { $0 = false }
+    }
+
+    private func check() {
+        guard let tap else {
+            install()
+            return
+        }
+        if !canCreateKeyTap() {
+            keyLog.notice("Accessibility permission removed, removing the key tap")
+            remove()
+            return
+        }
+        guard let info = ownTapInformation() else { return }
+        if !info.enabled { CGEvent.tapEnable(tap: tap, enable: true) }
+        guard info.avgUsecLatency > Self.maxLatencyMicroseconds else { return }
+        let milliseconds = Int(info.avgUsecLatency / 1000)
+        if let replacedAt, CFAbsoluteTimeGetCurrent() - replacedAt < Self.replacementGracePeriod {
+            keyLog.error("Key tap slow again (\(milliseconds) ms per key) right after replacing it, restarting the app")
+            exit(EXIT_FAILURE)  // launchd starts it again
+        }
+        keyLog.notice("Key tap slow (\(milliseconds) ms per key), replacing it")
+        remove()
+        install()
+        replacedAt = CFAbsoluteTimeGetCurrent()
+    }
+
+    // WindowServer's statistics for this app's tap.
+    private func ownTapInformation() -> CGEventTapInformation? {
+        var count: UInt32 = 0
+        guard CGGetEventTapList(0, nil, &count) == .success, count > 0 else { return nil }
+        var list = [CGEventTapInformation](repeating: CGEventTapInformation(), count: Int(count))
+        guard CGGetEventTapList(count, &list, &count) == .success else { return nil }
+        let pid = getpid()
+        return list.prefix(Int(count)).first { $0.tappingProcess == pid && $0.options == .defaultTap }
+    }
+
+    private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        let pass = Unmanaged.passUnretained(event)
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            return pass
+        }
+        guard let key = brightnessKeyEvent(type: type, event: event) else { return pass }
+        let modifiers = event.flags.intersection([.maskCommand, .maskShift, .maskAlternate, .maskControl])
+        let isPress = key.isDown && !key.isRepeat
+        // The actions shell out to pmset, so they run on the main thread after the callback returns.
+        if !key.isUp && modifiers == .maskCommand {
+            if isPress {
+                keyLog.debug("Cmd + Brightness Down")
+                DispatchQueue.main.async(execute: onDim)
+            }
+            return nil
+        }
+        if key.isUp {
+            if swallowingBrightnessUp {
+                if !key.isDown { swallowingBrightnessUp = false }
+                return nil
+            }
+            if isPress && modifiers.subtracting(.maskCommand).isEmpty && undoArmed {
+                keyLog.debug("Brightness Up after dim")
+                // Disarmed here, so a second press before the main thread runs the undo reaches macOS.
+                undoArmed = false
+                swallowingBrightnessUp = true
+                DispatchQueue.main.async(execute: onUndoDim)
+                return nil
+            }
+        }
+        return pass
+    }
 }
 
 // A small on/off switch. Template image, so it follows the menu bar's colors like system icons.
@@ -260,11 +417,16 @@ func switchImage(on: Bool) -> NSImage {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let menu = NSMenu()
-    var timer: Timer?
-    var trustTimer: Timer?
+    var powerSettingsWatcher: PowerSettingsWatcher?
+    lazy var keyTap = BrightnessKeyTap(onDim: { [weak self] in self?.keepOnAndDim() },
+                                       onUndoDim: { [weak self] in self?.undoKeepOnAndDim() })
     var lidClosed = false
     // True when the clamshell automation switched to Never, so opening the lid should switch back.
     var restoreOnLidOpen = false
+    // Brightness before Cmd + Brightness Down dimmed the screen. While set, the next Brightness Up undoes the dim.
+    var brightnessBeforeDim: Float? {
+        didSet { keyTap.undoArmed = brightnessBeforeDim != nil }
+    }
 
     func applicationDidFinishLaunching(_ note: Notification) {
         item.button?.target = self
@@ -274,30 +436,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refresh()
         checkLid()
         registerHotKey(keyCode: kVK_F1, modifiers: cmdKey) { toggleMirroring() }
-        if !installKeyTap() {
-            // Shows the system prompt to allow Accessibility; the timer below retries until it's granted.
+        keyTap.start()
+        if !keyTap.isInstalled {
+            // Shows the system prompt to allow Accessibility; the tap's self-check installs it once granted.
             let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
             AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
         }
+        // Posted when the Accessibility list changes. Delivered immediately, since AppKit holds back
+        // distributed notifications for apps that aren't active, and this one never is.
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(accessibilityChanged),
+            name: NSNotification.Name("com.apple.accessibility.api"), object: nil,
+            suspensionBehavior: .deliverImmediately)
         // Closing or opening the lid turns the built-in display off or on.
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.checkLid() }
-        // Pick up changes made in System Settings.
-        timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
             self?.checkLid()
             self?.refresh()
-            if brightnessKeyTap == nil { _ = self?.installKeyTap() }
         }
-        // Checked twice a second, in every run loop mode, so a removed permission can't freeze the keyboard
-        // for longer than that, even while a menu is open.
-        trustTimer = Timer(timeInterval: 0.5, repeats: true) { _ in removeBrightnessKeyTapIfRevoked() }
-        RunLoop.main.add(trustTimer!, forMode: .common)
+        // Picks up changes made in System Settings.
+        powerSettingsWatcher = PowerSettingsWatcher { [weak self] in self?.refresh() }
     }
 
-    func installKeyTap() -> Bool {
-        installBrightnessKeyTap(dim: { [weak self] in self?.keepOnAndDim() },
-                                undoDim: { [weak self] in self?.undoKeepOnAndDim() })
+    // TCC can apply the change a moment after the notification, so the tap checks twice.
+    @objc func accessibilityChanged() {
+        keyTap.checkNow()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.keyTap.checkNow() }
     }
 
     @objc func openAccessibilitySettings() {
@@ -386,7 +554,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let dim = NSMenuItem(title: "Keep On and Dim Screen (⌘ Brightness Down)", action: #selector(keepOnAndDim), keyEquivalent: "")
         dim.target = self
         menu.addItem(dim)
-        if brightnessKeyTap == nil {
+        if !keyTap.isInstalled {
             let allow = NSMenuItem(title: "Allow Accessibility for ⌘ Brightness Down…", action: #selector(openAccessibilitySettings), keyEquivalent: "")
             allow.target = self
             menu.addItem(allow)

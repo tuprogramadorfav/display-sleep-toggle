@@ -2,7 +2,7 @@
 
 swiftPackages.stdenv.mkDerivation {
   pname = "display-sleep-toggle";
-  version = "1.0";
+  version = "1.1";
   src = ./.;
   nativeBuildInputs = [ swift rcodesign ];
   # The app holds the Accessibility permission, so it is signed with the hardened runtime: otherwise

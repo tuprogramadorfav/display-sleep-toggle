@@ -66,6 +66,8 @@ The brightness key shortcuts need the Accessibility permission. The app asks for
 
 - **sudo, for two commands only.** macOS needs root to change display sleep, so the installer adds a rule that lets your user run exactly `pmset -a displaysleep 0` and `pmset -a displaysleep 10` without a password, and nothing else. Any program running as you can use that rule too, so the most it can do is keep your display from sleeping.
 - **Accessibility**, to see Cmd + Brightness Down and Brightness Up before macOS acts on them. macOS only offers this as a tap on all keys, but the app acts on those two keys alone and passes every other key through untouched. It never stores keystrokes, has no network access code, and, like every app, can't see what you type into password fields. The app is built with the hardened runtime, so other programs can't load their code into it to borrow this permission.
+
+  Every key press on the Mac passes through that tap, so it runs on a thread of its own, and the app checks it every 2 seconds: if WindowServer reports it slow (over 200 ms per key), the app replaces it, and if the replacement is slow too, the app quits so launchd starts it again. A slow tap shows up as lag or repeated letters everywhere, not only on the brightness keys.
 - **A private macOS framework (DisplayServices)** to read and set the built-in screen's brightness, since Apple Silicon has no public API for it. It's loaded from /System, which macOS protects from changes.
 
 **Keeping the display on also keeps your Mac unlocked.** macOS locks when the display turns off, so while the switch is on, walking away leaves your Mac open. Cmd + Brightness Down makes this easy to miss: the screen looks off, but it's only dimmed. Lock it with Ctrl-Cmd-Q when you step away.
